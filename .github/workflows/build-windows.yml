@@ -20,7 +20,9 @@ env:
 
 jobs:
   build:
-    runs-on: windows-2025
+    # windows-2022 = VS 2022 (MSVC 14.4x) + CMake 3.31, the combination that is
+    # known to build MiKTeX. (windows-2025 has moved to VS 2026 / CMake 4.x.)
+    runs-on: windows-2022
     timeout-minutes: 360
     defaults:
       run:
@@ -68,7 +70,8 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}\boost
-          key: boost-${{ env.BOOST_VERSION }}-locale-static-md-x64-msvc143-v1
+          # VCToolsVersion (set by msvc-dev-cmd) ties the cache to the compiler
+          key: boost-${{ env.BOOST_VERSION }}-locale-static-md-x64-msvc${{ env.VCToolsVersion }}-v1
 
       # MiKTeX needs the static, x64, /MD Boost.Locale library built with the
       # same toolset (vc143) as MiKTeX itself.
@@ -96,8 +99,9 @@ jobs:
       - name: Configure
         run: |
           $env:PATH = "$env:PATH;C:\msys64\usr\bin"
+          # No CMAKE_BUILD_TYPE: MiKTeX forces RelWithDebInfo on Windows (see
+          # "set the build type" in CMakeLists.txt); the packaging step drops the PDBs.
           cmake -S . -B "$env:RUNNER_TEMP\build" -G Ninja `
-            -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
             -DCMAKE_INSTALL_PREFIX="$env:RUNNER_TEMP\install" `
             -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR;$env:ICU_ROOT" `
@@ -112,10 +116,25 @@ jobs:
 
       # Some build steps run freshly built Qt programs; install-qt-action has
       # put Qt's bin directory first on PATH, so they load the right Qt DLLs.
+      #
+      # Libraries/MiKTeX/Core/Session/SessionImpl.h does `#import` of the session
+      # type library, so every core source file that includes it (re)generates
+      # MiKTeX*-session.tlh/.tli in its object directory (one per source
+      # subfolder). Files of the same subfolder compiled in parallel collide on
+      # those writes ("C1083: Cannot open include file ... .tlh: Permission
+      # denied"). So the core library's objects are compiled one at a time first.
       - name: Build
         run: |
           $env:PATH = "$env:PATH;C:\msys64\usr\bin"
-          cmake --build "$env:RUNNER_TEMP\build"
+          $build = "$env:RUNNER_TEMP\build"
+          $coreObjs = @(Select-String -Path "$build\build.ninja" `
+              -Pattern '^build (Libraries\\MiKTeX\\Core\\(shared|static)\\CMakeFiles\\[^\\]+\.dir\\[^:]+\.obj):' |
+            ForEach-Object { $_.Matches[0].Groups[1].Value })
+          if ($coreObjs.Count -eq 0) { throw 'MiKTeX core objects not found in build.ninja' }
+          Write-Host "Compiling $($coreObjs.Count) MiKTeX core objects serially"
+          ninja -C $build -j 1 @coreObjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build $build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Install
