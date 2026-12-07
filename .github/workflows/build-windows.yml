@@ -2,7 +2,7 @@ name: Build (Windows x64, Qt 6)
 
 on:
   push:
-    branches: [next]
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
