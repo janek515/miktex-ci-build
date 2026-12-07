@@ -162,18 +162,33 @@ jobs:
           archive: false
           if-no-files-found: error
 
-      # Runs programs from the unzipped artifact with only Windows on PATH,
-      # so a DLL missing from the zip makes this step fail.
+      # Runs programs from the unzipped artifact with only Windows on PATH, so a
+      # DLL missing from the zip makes this step fail. Only Windows loader/crash
+      # errors count (NTSTATUS 0xC...: e.g. 0xC0000135 DLL not found, 0xC0000139
+      # entry point not found, 0xC000007B bad image, 0xC0000005 crash). An
+      # ordinary non-zero exit is fine: the runner has no MiKTeX setup, so e.g.
+      # miktex-pdftex --version exits with 1 after it has loaded and started.
       - name: Smoke test
         run: |
           7z x "${{ steps.package.outputs.zip }}" -o"$env:RUNNER_TEMP\smoke" -y -bso0
           $bin = "$env:RUNNER_TEMP\smoke\MiKTeX\miktex\bin\x64"
           $log = "$env:RUNNER_TEMP\smoke.log"
           $env:PATH = "C:\Windows\System32;C:\Windows"
+          $failed = @()
           foreach ($p in 'miktex', 'miktex-pdftex', 'miktex-xetex', 'miktex-bibtexu', 'miktex-texworks') {
             $proc = Start-Process "$bin\$p.exe" -ArgumentList '--version' -NoNewWindow -Wait -PassThru `
                       -RedirectStandardOutput $log -RedirectStandardError "$log.err"
-            $first = Get-Content $log, "$log.err" -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($proc.ExitCode -ne 0) { throw "${p} --version failed (exit $($proc.ExitCode)): $first" }
-            Write-Host "${p}: $first"
+            $code = $proc.ExitCode
+            $hex = '0x{0:X8}' -f $code
+            $out = @(Get-Content $log, "$log.err" -ErrorAction SilentlyContinue)
+            if ($code -lt 0) {
+              Write-Host "::error::$p did not start or crashed: exit $hex"
+              $failed += $p
+            } elseif ($code -ne 0) {
+              Write-Host "${p}: started, exited with $code (expected without a MiKTeX setup)"
+            } else {
+              Write-Host "${p}: $($out | Select-Object -First 1)"
+            }
+            if ($code -ne 0) { $out | Select-Object -Last 15 | ForEach-Object { Write-Host "    $_" } }
           }
+          if ($failed) { throw "failed to start: $($failed -join ', ')" }
