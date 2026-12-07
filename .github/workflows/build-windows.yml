@@ -111,6 +111,7 @@ jobs:
             -DWITH_UI_MFC=OFF `
             -DWITH_MIKTEX_DOC=OFF `
             -DWITH_MIKTEX_API_DOC=OFF `
+            -DWITH_LEGACY_WINDOWS_SUPPORT=OFF `
             -DINSTALL_MIKTEX_HEADERS=OFF
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
