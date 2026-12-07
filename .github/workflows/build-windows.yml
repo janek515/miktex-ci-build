@@ -1,0 +1,160 @@
+name: Build (Windows x64, Qt 6)
+
+on:
+  push:
+    branches: [next]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  QT_VERSION: 6.10.3
+  QT_ARCH: win64_msvc2022_64
+  BOOST_VERSION: 1.92.0
+  ICU_VERSION: 79.1
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up MSVC (x64)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Qt ${{ env.QT_VERSION }}
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          host: windows
+          target: desktop
+          arch: ${{ env.QT_ARCH }}
+          modules: qt5compat
+          cache: true
+
+      # cat, diff, sed, msgfmt/msgmerge/xgettext, xsltproc, bison, flex.
+      # MSYS2 is preinstalled on the runner but not on PATH; it is appended to
+      # PATH only in the build step, so its link.exe etc. never shadow MSVC.
+      - name: Install build tools (MSYS2)
+        run: |
+          C:\msys64\usr\bin\bash.exe -lc "pacman -Sy --noconfirm --needed bison flex gettext libxslt diffutils sed coreutils m4"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Download ICU ${{ env.ICU_VERSION }}
+        run: |
+          $zip = "icu4c-$env:ICU_VERSION-Win64-MSVC2026.zip"
+          $tag = "release-$env:ICU_VERSION"
+          curl.exe -fsSL --retry 3 -o "$env:RUNNER_TEMP\icu.zip" "https://github.com/unicode-org/icu/releases/download/$tag/$zip"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          7z x "$env:RUNNER_TEMP\icu.zip" -o"$env:RUNNER_TEMP\icu" -y -bso0
+          $root = (Get-ChildItem "$env:RUNNER_TEMP\icu" -Recurse -Directory -Filter bin64 | Select-Object -First 1).Parent.FullName
+          if (-not $root) { throw 'bin64 not found in ICU archive' }
+          "ICU_ROOT=$root" >> $env:GITHUB_ENV
+
+      - name: Restore Boost
+        id: boost-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}\boost
+          key: boost-${{ env.BOOST_VERSION }}-locale-static-md-x64-msvc143-v1
+
+      # MiKTeX needs the static, x64, /MD Boost.Locale library built with the
+      # same toolset (vc143) as MiKTeX itself.
+      - name: Build Boost.Locale ${{ env.BOOST_VERSION }}
+        if: steps.boost-cache.outputs.cache-hit != 'true'
+        run: |
+          $v = $env:BOOST_VERSION
+          curl.exe -fsSL --retry 3 -o "$env:RUNNER_TEMP\boost.7z" "https://github.com/boostorg/boost/releases/download/boost-$v/boost-$v-b2-nodocs.7z"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          7z x "$env:RUNNER_TEMP\boost.7z" -o"$env:RUNNER_TEMP\boost-src" -y -bso0
+          $src = (Get-ChildItem "$env:RUNNER_TEMP\boost-src" -Directory | Select-Object -First 1).FullName
+          Push-Location $src
+          .\bootstrap.bat msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\b2 toolset=msvc-14.3 --with-locale link=static runtime-link=shared address-model=64 `
+               variant=release threading=multi -j $env:NUMBER_OF_PROCESSORS stage
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
+          # keep only what MiKTeX needs: headers + compiled libraries
+          New-Item -ItemType Directory "$env:RUNNER_TEMP\boost" | Out-Null
+          Move-Item "$src\boost" "$env:RUNNER_TEMP\boost\boost"
+          Move-Item "$src\stage" "$env:RUNNER_TEMP\boost\stage"
+          Get-ChildItem "$env:RUNNER_TEMP\boost\stage\lib" -Filter *locale*
+
+      - name: Configure
+        run: |
+          $env:PATH = "$env:PATH;C:\msys64\usr\bin"
+          cmake -S . -B "$env:RUNNER_TEMP\build" -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
+            -DCMAKE_INSTALL_PREFIX="$env:RUNNER_TEMP\install" `
+            -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR;$env:ICU_ROOT" `
+            -DBOOST_ROOT="$env:RUNNER_TEMP\boost" `
+            -DBOOST_LIBRARYDIR="$env:RUNNER_TEMP\boost\stage\lib" `
+            -DBoost_NO_BOOST_CMAKE=ON `
+            -DWITH_UI_MFC=OFF `
+            -DWITH_MIKTEX_DOC=OFF `
+            -DWITH_MIKTEX_API_DOC=OFF `
+            -DINSTALL_MIKTEX_HEADERS=OFF
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Some build steps run freshly built Qt programs; install-qt-action has
+      # put Qt's bin directory first on PATH, so they load the right Qt DLLs.
+      - name: Build
+        run: |
+          $env:PATH = "$env:PATH;C:\msys64\usr\bin"
+          cmake --build "$env:RUNNER_TEMP\build"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Install
+        run: |
+          cmake --install "$env:RUNNER_TEMP\build"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package
+        id: package
+        run: |
+          $name = "miktex-windows-x64-qt6-$("${{ github.sha }}".Substring(0, 7))"
+          & .github/scripts/package-windows.ps1 `
+            -InstallPrefix "$env:RUNNER_TEMP\install" `
+            -QtBinDir "$env:QT_ROOT_DIR\bin" `
+            -DllSearchDirs "$env:ICU_ROOT\bin64" `
+            -OutputZip "$env:RUNNER_TEMP\dist\$name.zip"
+          "zip=$env:RUNNER_TEMP\dist\$name.zip" >> $env:GITHUB_OUTPUT
+          "name=$name.zip" >> $env:GITHUB_OUTPUT
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: ${{ steps.package.outputs.zip }}
+          archive: false
+          if-no-files-found: error
+
+      # Runs programs from the unzipped artifact with only Windows on PATH,
+      # so a DLL missing from the zip makes this step fail.
+      - name: Smoke test
+        run: |
+          7z x "${{ steps.package.outputs.zip }}" -o"$env:RUNNER_TEMP\smoke" -y -bso0
+          $bin = "$env:RUNNER_TEMP\smoke\MiKTeX\miktex\bin\x64"
+          $log = "$env:RUNNER_TEMP\smoke.log"
+          $env:PATH = "C:\Windows\System32;C:\Windows"
+          foreach ($p in 'miktex', 'miktex-pdftex', 'miktex-xetex', 'miktex-bibtexu', 'miktex-texworks') {
+            $proc = Start-Process "$bin\$p.exe" -ArgumentList '--version' -NoNewWindow -Wait -PassThru `
+                      -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+            $first = Get-Content $log, "$log.err" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($proc.ExitCode -ne 0) { throw "${p} --version failed (exit $($proc.ExitCode)): $first" }
+            Write-Host "${p}: $first"
+          }
